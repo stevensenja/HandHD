@@ -1,0 +1,89 @@
+name: Build HandHD for Windows
+
+on:
+  push:
+    paths: ['HandHD.zip', '.github/workflows/build-handhd.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip the project
+        run: |
+          Expand-Archive HandHD.zip -DestinationPath src -Force
+          $main = Get-ChildItem src -Recurse -Filter requirements.txt | Select-Object -First 1
+          "ROOT=$($main.DirectoryName)" >> $env:GITHUB_ENV
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download the engine and small models
+        working-directory: ${{ env.ROOT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Checked($url, $out, $sha) {
+            curl.exe -fsSL --retry 5 --retry-all-errors -o $out $url
+            if ($LASTEXITCODE) { throw "Download failed: $url" }
+            $got = (Get-FileHash $out -Algorithm SHA256).Hash
+            if ($got -ne $sha) { throw "Wrong file: $out ($got)" }
+          }
+          New-Item -ItemType Directory -Force bundled, sd | Out-Null
+          Get-Checked 'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1352-400a530/sd-master-400a530-bin-win-vulkan-x64.zip' sd.zip '8deed846e8ca3d3aff009f64bbde37b23719b9484e8fd091382640bfecce694a'
+          Expand-Archive sd.zip -DestinationPath sd -Force
+          Remove-Item sd/sd-server.exe, sd/start-server.* -ErrorAction SilentlyContinue
+          # Visual C++ files the engine needs, in case the PC does not have them
+          foreach ($d in 'msvcp140.dll','msvcp140_codecvt_ids.dll','vcruntime140.dll','vcruntime140_1.dll','vcomp140.dll') {
+            Copy-Item "$env:SystemRoot/System32/$d" sd/
+          }
+          Get-Checked 'https://huggingface.co/opencv/palm_detection_mediapipe/resolve/main/palm_detection_mediapipe_2023feb.onnx' bundled/palm.onnx '78ff51c38496b7fc8b8ebdb6cc8c1abb02fa6c38427c6848254cdaba57fcce7c'
+          Get-Checked 'https://huggingface.co/opencv/handpose_estimation_mediapipe/resolve/main/handpose_estimation_mediapipe_2023feb.onnx' bundled/handpose.onnx 'db0898ae717b76b075d9bf563af315b29562e11f8df5027a1ef07b02bef6d81c'
+          Get-Checked 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth' esrgan.pth '4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1'
+
+      - name: Prepare the upscaler
+        working-directory: ${{ env.ROOT }}
+        run: |
+          python -m venv exporter
+          exporter/Scripts/python -m pip install -q torch==2.7.1 onnx==1.18.0 "numpy<2.3" --extra-index-url https://download.pytorch.org/whl/cpu
+          if ($LASTEXITCODE) { exit 1 }
+          exporter/Scripts/python export_upscaler.py esrgan.pth bundled/upscaler.onnx
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Build the app
+        working-directory: ${{ env.ROOT }}
+        run: |
+          pip install -q -r requirements.txt
+          if ($LASTEXITCODE) { exit 1 }
+          pyinstaller --noconfirm --clean --windowed --onedir --name HandHD --paths app --collect-all onnxruntime --add-data "bundled;bundled" --add-data "sd;sd" app/main.py
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item README.txt dist/HandHD/
+
+      - name: Check that the app starts
+        working-directory: ${{ env.ROOT }}
+        run: |
+          # Real PCs get vulkan-1.dll from the graphics driver. This build machine has no graphics card,
+          # so borrow the browser's copy for the test only.
+          $sd = 'dist/HandHD/_internal/sd/vulkan-1.dll'
+          $borrowed = $false
+          if (-not (Test-Path "$env:SystemRoot/System32/vulkan-1.dll")) {
+            $v = Get-ChildItem "$env:ProgramFiles/Google/Chrome/Application", "${env:ProgramFiles(x86)}/Microsoft/Edge/Application" -Recurse -Filter vulkan-1.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($v) { Copy-Item $v.FullName $sd; $borrowed = $true }
+          }
+          $p = Start-Process dist/HandHD/HandHD.exe -ArgumentList '--selftest', "$PWD\selftest.txt" -PassThru
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); throw 'The app did not answer' }
+          Get-Content selftest.txt
+          if ($borrowed) { Remove-Item $sd }
+          if ($p.ExitCode) { throw 'Self-test failed, see the text above' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HandHD-Windows
+          path: ${{ env.ROOT }}/dist
+          retention-days: 30
